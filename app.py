@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -6,8 +7,12 @@ import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
 from src.explainability import explain_single_flow, get_explainer
+from src.incident_report import generate_incident_report
+
+load_dotenv()
 
 MODEL_PATH = Path("models/rf_model.joblib")
 FEATURES_PATH = Path("models/feature_names.json")
@@ -81,11 +86,13 @@ if "all_scanned" not in st.session_state:
     st.session_state.all_scanned = pd.DataFrame(
         columns=["Timestamp", "Prediction", "Confidence", "Severity", "Destination Port", "Flow Duration"]
     )
+if "incident_reports" not in st.session_state:
+    st.session_state.incident_reports = {}
 
 # --- Header ---
 st.title("SentinelAI — Cyber Threat Detection Prototype")
 st.caption(
-    "Prototype trained on a CICIDS2017 sample using Random Forest + SHAP explainability. "
+    "Prototype trained on a CICIDS2017 sample using Random Forest + SHAP + Gemini Flash. "
     "For educational and demonstration purposes only — not proof against real-world attacks."
 )
 
@@ -114,6 +121,7 @@ if mode == "Replay Sample Traffic":
                 st.session_state.alert_features = pd.concat(
                     [X_batch[threat_mask], st.session_state.alert_features], ignore_index=True
                 )
+                st.session_state.incident_reports = {}
 else:
     uploaded_file = st.sidebar.file_uploader("Upload network flow CSV", type=["csv"])
     if uploaded_file is not None and st.sidebar.button("Scan Uploaded CSV", type="primary"):
@@ -130,6 +138,7 @@ else:
                 st.session_state.alert_features = pd.concat(
                     [X_batch[threat_mask], st.session_state.alert_features], ignore_index=True
                 )
+                st.session_state.incident_reports = {}
             st.sidebar.success(f"Scanned {len(res):,} flows ({int(threat_mask.sum()):,} threats detected).")
         except Exception as e:
             st.sidebar.error(f"Error scanning CSV: {e}")
@@ -138,7 +147,17 @@ if st.sidebar.button("Clear History"):
     st.session_state.alert_history = st.session_state.alert_history.iloc[0:0]
     st.session_state.alert_features = pd.DataFrame()
     st.session_state.all_scanned = st.session_state.all_scanned.iloc[0:0]
+    st.session_state.incident_reports = {}
     st.rerun()
+
+st.sidebar.divider()
+st.sidebar.header("Gemini AI Settings")
+env_key_loaded = bool(os.getenv("GEMINI_API_KEY"))
+if env_key_loaded:
+    st.sidebar.success("GEMINI_API_KEY loaded from .env")
+    manual_api_key = ""
+else:
+    manual_api_key = st.sidebar.text_input("Gemini API Key (optional if .env set)", type="password")
 
 # --- KPI Metrics ---
 scanned = st.session_state.all_scanned
@@ -186,8 +205,8 @@ if total_threats > 0:
     selected_idx = options.index(selected_label)
 
     flow_row = st.session_state.alert_features.iloc[[selected_idx]]
-    pred_class = alerts.loc[selected_idx, "Prediction"]
-    shap_df = explain_single_flow(explainer, model, flow_row, pred_class, top_n=8)
+    alert_row = alerts.loc[selected_idx]
+    shap_df = explain_single_flow(explainer, model, flow_row, alert_row["Prediction"], top_n=8)
 
     left, right = st.columns(2)
     with left:
@@ -196,5 +215,27 @@ if total_threats > 0:
     with right:
         st.write("**Feature Values & SHAP Impact**")
         st.dataframe(shap_df, width="stretch")
+
+    # --- Gemini Incident Report Panel ---
+    st.divider()
+    st.subheader("AI Incident Report (Gemini Flash)")
+    if st.button("Generate Incident Report", type="primary"):
+        with st.spinner("Generating SOC incident report with Gemini Flash..."):
+            try:
+                report = generate_incident_report(
+                    prediction=alert_row["Prediction"],
+                    confidence=alert_row["Confidence"],
+                    severity=alert_row["Severity"],
+                    dest_port=alert_row["Destination Port"],
+                    flow_duration=alert_row["Flow Duration"],
+                    shap_df=shap_df,
+                    api_key=manual_api_key or None,
+                )
+                st.session_state.incident_reports[selected_idx] = report
+            except Exception as e:
+                st.error(f"Could not generate report: {e}")
+
+    if selected_idx in st.session_state.incident_reports:
+        st.markdown(st.session_state.incident_reports[selected_idx])
 else:
     st.write("No threats flagged yet.")
