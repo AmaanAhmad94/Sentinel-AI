@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.explainability import explain_single_flow, get_explainer
+
 MODEL_PATH = Path("models/rf_model.joblib")
 FEATURES_PATH = Path("models/feature_names.json")
 SAMPLE_DATA_PATH = Path("data/processed/cleaned_sample.csv")
@@ -15,11 +17,12 @@ st.set_page_config(page_title="SentinelAI — Cyber Threat Prototype", layout="w
 
 
 @st.cache_resource
-def load_model_and_features():
+def load_model_and_explainer():
     model = joblib.load(MODEL_PATH)
     with open(FEATURES_PATH, "r") as f:
         feature_names = json.load(f)
-    return model, feature_names
+    explainer = get_explainer(model)
+    return model, feature_names, explainer
 
 
 @st.cache_data
@@ -49,8 +52,8 @@ def prepare_features(df: pd.DataFrame, feature_names: list[str]) -> pd.DataFrame
     return df[feature_names]
 
 
-def run_predictions(df: pd.DataFrame, model, feature_names: list[str]) -> pd.DataFrame:
-    X = prepare_features(df, feature_names)
+def run_predictions(df: pd.DataFrame, model, feature_names: list[str]):
+    X = prepare_features(df, feature_names).reset_index(drop=True)
     preds = model.predict(X)
     probs = model.predict_proba(X).max(axis=1)
 
@@ -64,7 +67,7 @@ def run_predictions(df: pd.DataFrame, model, feature_names: list[str]) -> pd.Dat
             "Flow Duration": X["Flow Duration"].values if "Flow Duration" in X.columns else "N/A",
         }
     )
-    return results
+    return results, X
 
 
 # --- Session State ---
@@ -72,6 +75,8 @@ if "alert_history" not in st.session_state:
     st.session_state.alert_history = pd.DataFrame(
         columns=["Timestamp", "Prediction", "Confidence", "Severity", "Destination Port", "Flow Duration"]
     )
+if "alert_features" not in st.session_state:
+    st.session_state.alert_features = pd.DataFrame()
 if "all_scanned" not in st.session_state:
     st.session_state.all_scanned = pd.DataFrame(
         columns=["Timestamp", "Prediction", "Confidence", "Severity", "Destination Port", "Flow Duration"]
@@ -80,11 +85,11 @@ if "all_scanned" not in st.session_state:
 # --- Header ---
 st.title("SentinelAI — Cyber Threat Detection Prototype")
 st.caption(
-    "Prototype trained on a CICIDS2017 sample using Random Forest. "
+    "Prototype trained on a CICIDS2017 sample using Random Forest + SHAP explainability. "
     "For educational and demonstration purposes only — not proof against real-world attacks."
 )
 
-model, feature_names = load_model_and_features()
+model, feature_names, explainer = load_model_and_explainer()
 sample_df = load_sample_data()
 
 # --- Sidebar Controls ---
@@ -98,31 +103,40 @@ if mode == "Replay Sample Traffic":
             st.error("Sample file not found at data/processed/cleaned_sample.csv.")
         else:
             batch = sample_df.sample(n=batch_size)
-            res = run_predictions(batch, model, feature_names)
+            res, X_batch = run_predictions(batch, model, feature_names)
             st.session_state.all_scanned = pd.concat([res, st.session_state.all_scanned], ignore_index=True)
-            alerts = res[res["Prediction"] != "BENIGN"]
-            if not alerts.empty:
+
+            threat_mask = res["Prediction"] != "BENIGN"
+            if threat_mask.any():
                 st.session_state.alert_history = pd.concat(
-                    [alerts, st.session_state.alert_history], ignore_index=True
+                    [res[threat_mask], st.session_state.alert_history], ignore_index=True
+                )
+                st.session_state.alert_features = pd.concat(
+                    [X_batch[threat_mask], st.session_state.alert_features], ignore_index=True
                 )
 else:
     uploaded_file = st.sidebar.file_uploader("Upload network flow CSV", type=["csv"])
     if uploaded_file is not None and st.sidebar.button("Scan Uploaded CSV", type="primary"):
         try:
             up_df = pd.read_csv(uploaded_file, low_memory=False)
-            res = run_predictions(up_df, model, feature_names)
+            res, X_batch = run_predictions(up_df, model, feature_names)
             st.session_state.all_scanned = pd.concat([res, st.session_state.all_scanned], ignore_index=True)
-            alerts = res[res["Prediction"] != "BENIGN"]
-            if not alerts.empty:
+
+            threat_mask = res["Prediction"] != "BENIGN"
+            if threat_mask.any():
                 st.session_state.alert_history = pd.concat(
-                    [alerts, st.session_state.alert_history], ignore_index=True
+                    [res[threat_mask], st.session_state.alert_history], ignore_index=True
                 )
-            st.sidebar.success(f"Scanned {len(res):,} flows ({len(alerts):,} threats detected).")
+                st.session_state.alert_features = pd.concat(
+                    [X_batch[threat_mask], st.session_state.alert_features], ignore_index=True
+                )
+            st.sidebar.success(f"Scanned {len(res):,} flows ({int(threat_mask.sum()):,} threats detected).")
         except Exception as e:
             st.sidebar.error(f"Error scanning CSV: {e}")
 
 if st.sidebar.button("Clear History"):
     st.session_state.alert_history = st.session_state.alert_history.iloc[0:0]
+    st.session_state.alert_features = pd.DataFrame()
     st.session_state.all_scanned = st.session_state.all_scanned.iloc[0:0]
     st.rerun()
 
@@ -158,6 +172,29 @@ else:
 # --- Alert History ---
 st.subheader("Alert History (Flagged Threats)")
 if total_threats > 0:
-    st.dataframe(alerts.head(100), use_container_width=True)
+    st.dataframe(alerts.head(100), width="stretch")
+
+    # --- SHAP Explanation Panel ---
+    st.divider()
+    st.subheader("Explain Flagged Alert (SHAP)")
+    max_idx = min(len(alerts), 50)
+    options = [
+        f"Alert #{i} | {alerts.loc[i, 'Prediction']} ({alerts.loc[i, 'Confidence']}%) | Port {alerts.loc[i, 'Destination Port']}"
+        for i in range(max_idx)
+    ]
+    selected_label = st.selectbox("Select an alert to explain why it was flagged:", options)
+    selected_idx = options.index(selected_label)
+
+    flow_row = st.session_state.alert_features.iloc[[selected_idx]]
+    pred_class = alerts.loc[selected_idx, "Prediction"]
+    shap_df = explain_single_flow(explainer, model, flow_row, pred_class, top_n=8)
+
+    left, right = st.columns(2)
+    with left:
+        st.write("**Top Contributing Features (Positive = pushes toward threat)**")
+        st.bar_chart(shap_df.set_index("Feature")["SHAP Impact"])
+    with right:
+        st.write("**Feature Values & SHAP Impact**")
+        st.dataframe(shap_df, width="stretch")
 else:
     st.write("No threats flagged yet.")
