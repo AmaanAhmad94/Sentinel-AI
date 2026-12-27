@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Secrets & Environment
+.env
+.streamlit/secrets.toml
+
+# Datasets (never commit)
+data/
+*.csv
