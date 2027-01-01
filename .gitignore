@@ -229,3 +229,4 @@ __marimo__/
 # Datasets (never commit)
 data/
 *.csv
+sentinel_users.db

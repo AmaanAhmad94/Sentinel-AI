@@ -10,6 +10,14 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from src.auth import (
+    authenticate_user,
+    get_storage_backend,
+    init_auth_db,
+    load_audit_events,
+    register_user,
+    save_audit_event,
+)
 from src.explainability import explain_single_flow, get_explainer
 from src.incident_report import generate_incident_report
 from src.soc_features import ask_soc_copilot, map_mitre_attack
@@ -30,6 +38,15 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+@st.cache_resource
+def setup_database():
+    init_auth_db()
+    return True
+
+
+setup_database()
 
 
 def apply_soc_background(image_path: str = "assets/bg.jpg"):
@@ -90,6 +107,13 @@ def apply_soc_background(image_path: str = "assets/bg.jpg"):
             font-weight: 600;
             margin-bottom: 0.6rem;
         }}
+        .analyst-card {{
+            background: rgba(0, 229, 255, 0.08);
+            border: 1px solid rgba(0, 229, 255, 0.28);
+            border-radius: 10px;
+            padding: 0.75rem 0.9rem;
+            margin-bottom: 0.6rem;
+        }}
         div[data-testid="stMetric"] {{
             background-color: rgba(17, 24, 39, 0.82);
             backdrop-filter: blur(8px);
@@ -139,14 +163,50 @@ def load_sample_data():
 
 
 def log_audit_event(action: str, details: str):
-    """Append a timestamped event to the session compliance audit trail."""
+    """Append a timestamped event to both session state and persistent DB."""
+    user = st.session_state.get("auth_user")
+    username = user["username"] if user else "system"
+    analyst_tag = f"{user['username']} ({user['role']})" if user else "system"
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     st.session_state.audit_log.insert(
         0,
         {
-            "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "Timestamp": timestamp,
+            "Analyst": analyst_tag,
             "Action": action,
             "Details": details,
         },
+    )
+    try:
+        save_audit_event(timestamp, username, analyst_tag, action, details)
+    except Exception:
+        pass
+
+
+def set_alert_verdict(alert_id: str, verdict: str):
+    """Update a single alert's verdict by Alert ID before the UI rerenders."""
+    mask = st.session_state.alert_history["Alert ID"] == alert_id
+    if not mask.any():
+        return
+    row_idx = int(st.session_state.alert_history.index[mask][0])
+    alert_row = st.session_state.alert_history.loc[row_idx]
+    flow_row = st.session_state.alert_features.iloc[row_idx]
+
+    st.session_state.alert_history.loc[row_idx, "Analyst Verdict"] = verdict
+
+    row_dict = flow_row.to_dict()
+    row_dict["Alert ID"] = alert_id
+    row_dict["Original Prediction"] = alert_row["Prediction"]
+    row_dict["Corrected Label"] = (
+        alert_row["Prediction"] if verdict == "Confirmed Threat" else "BENIGN"
+    )
+    row_dict["Analyst Verdict"] = verdict
+    st.session_state.feedback_records[alert_id] = row_dict
+
+    log_audit_event(
+        "FEEDBACK_LOGGED",
+        f"{alert_id} marked as {verdict} (Label: {row_dict['Corrected Label']}).",
     )
 
 
@@ -241,25 +301,119 @@ COLUMNS = [
     "Flow Duration",
     "Analyst Verdict",
 ]
-if "alert_counter" not in st.session_state:
+
+
+def reset_live_telemetry():
     st.session_state.alert_counter = 0
-if "alert_history" not in st.session_state:
     st.session_state.alert_history = pd.DataFrame(columns=COLUMNS)
-if "alert_features" not in st.session_state:
     st.session_state.alert_features = pd.DataFrame()
-if "all_scanned" not in st.session_state:
     st.session_state.all_scanned = pd.DataFrame(columns=COLUMNS)
-if "incident_reports" not in st.session_state:
     st.session_state.incident_reports = {}
-if "feedback_records" not in st.session_state:
     st.session_state.feedback_records = {}
+    st.session_state.copilot_messages = []
+    st.session_state.last_inspected_alert = None
+    st.session_state.pop("selected_alert_id", None)
+
+
+if "auth_user" not in st.session_state:
+    st.session_state.auth_user = None
 if "audit_log" not in st.session_state:
     st.session_state.audit_log = []
-if "copilot_messages" not in st.session_state:
-    st.session_state.copilot_messages = []
-if "last_inspected_alert" not in st.session_state:
-    st.session_state.last_inspected_alert = None
+if "alert_history" not in st.session_state:
+    reset_live_telemetry()
 
+
+# --- Authentication Gate (Sign In / Sign Up) ---
+def render_auth_gate():
+    st.write("")
+    _, center, _ = st.columns([1, 1.5, 1])
+    with center:
+        st.markdown(
+            """
+            <div class="hero-box" style="text-align: center;">
+                <div class="status-pill">🔒 SECURE SOC ACCESS PORTAL</div>
+                <h1 class="hero-title" style="font-size: 1.85rem;">🛡️ SentinelAI</h1>
+                <div class="hero-sub">
+                    Authenticate to access live intrusion telemetry, SHAP analysis, and Gemini SOC Copilot.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        with st.container(border=True):
+            tab_signin, tab_signup = st.tabs(["🔐 Sign In", "📝 Create Account"])
+
+            with tab_signin:
+                with st.form("login_form"):
+                    username = st.text_input("Username", placeholder="analyst")
+                    password = st.text_input("Password", type="password", placeholder="••••••••")
+                    submitted = st.form_submit_button(
+                        "Sign In to Command Center", type="primary", width="stretch"
+                    )
+                if submitted:
+                    user = authenticate_user(username, password)
+                    if user:
+                        st.session_state.auth_user = user
+                        reset_live_telemetry()
+                        st.session_state.audit_log = load_audit_events(user["username"])
+                        log_audit_event(
+                            "USER_LOGIN",
+                            f"Signed in as {user['full_name']} ({user['role']}).",
+                        )
+                        st.rerun()
+                    else:
+                        st.error("Invalid username or password.")
+
+                st.caption(
+                    f"Demo Access — Username: **`analyst`** | Password: **`sentinel123`**  \n"
+                    f"Storage: **{get_storage_backend()}**"
+                )
+
+            with tab_signup:
+                with st.form("signup_form"):
+                    full_name = st.text_input("Full Name", placeholder="e.g., Amaan Ahmad")
+                    new_username = st.text_input("Username", placeholder="min 3 chars, no spaces")
+                    role = st.selectbox(
+                        "SOC Role",
+                        ["SOC Analyst", "Incident Responder", "Threat Hunter", "Security Admin"],
+                    )
+                    new_password = st.text_input(
+                        "Password", type="password", placeholder="min 6 characters"
+                    )
+                    confirm_password = st.text_input("Confirm Password", type="password")
+                    created = st.form_submit_button(
+                        "Create Analyst Account", type="primary", width="stretch"
+                    )
+                if created:
+                    if new_password != confirm_password:
+                        st.error("Passwords do not match.")
+                    else:
+                        ok, msg = register_user(new_username, full_name, role, new_password)
+                        if ok:
+                            clean_u = new_username.strip().lower()
+                            st.session_state.auth_user = {
+                                "username": clean_u,
+                                "full_name": full_name.strip(),
+                                "role": role,
+                            }
+                            reset_live_telemetry()
+                            st.session_state.audit_log = []
+                            log_audit_event(
+                                "USER_SIGNUP",
+                                f"Registered new {role} account '{clean_u}'.",
+                            )
+                            st.rerun()
+                        else:
+                            st.error(msg)
+
+
+if st.session_state.auth_user is None:
+    render_auth_gate()
+    st.stop()
+
+# ======================== AUTHENTICATED SOC DASHBOARD ========================
+current_user = st.session_state.auth_user
 model, feature_names, explainer = load_model_and_explainer()
 sample_df = load_sample_data()
 
@@ -270,13 +424,33 @@ st.markdown(
         <div class="status-pill">● SYSTEM ONLINE &nbsp;|&nbsp; RANDOM FOREST + SHAP + MITRE ATT&CK + GEMINI 3.5 FLASH-LITE</div>
         <h1 class="hero-title">🛡️ SentinelAI — Cyber Threat Command Center</h1>
         <div class="hero-sub">
-            AI-powered network intrusion detection prototype trained on CICIDS2017 (99.94% test accuracy).
-            For educational and demonstration purposes only.
+            AI-powered network intrusion detection &amp; real-time SOC threat intelligence.
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+# --- Sidebar: Analyst Profile & Sign Out ---
+st.sidebar.markdown(
+    f"""
+    <div class="analyst-card">
+        <div style="font-size: 0.75rem; color: #38BDF8; font-weight: 600; text-transform: uppercase;">Active Session</div>
+        <div style="font-size: 1rem; color: #F9FAFB; font-weight: 700;">👤 {current_user['full_name']}</div>
+        <div style="font-size: 0.82rem; color: #9CA3AF;">@{current_user['username']} &bull; {current_user['role']}</div>
+        <div style="font-size: 0.72rem; color: #34D399; margin-top: 0.3rem;">🗄️ {get_storage_backend()}</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+if st.sidebar.button("🚪 Sign Out", width="stretch"):
+    log_audit_event("USER_LOGOUT", f"{current_user['username']} signed out.")
+    st.session_state.auth_user = None
+    st.session_state.audit_log = []
+    reset_live_telemetry()
+    st.rerun()
+
+st.sidebar.divider()
 
 # --- Sidebar Controls ---
 st.sidebar.markdown("## 🎛️ Traffic Controls")
@@ -339,16 +513,9 @@ else:
         except Exception as e:
             st.sidebar.error(f"Error scanning CSV: {e}")
 
-if st.sidebar.button("🗑️ Clear Session History", width="stretch"):
-    st.session_state.alert_counter = 0
-    st.session_state.alert_history = pd.DataFrame(columns=COLUMNS)
-    st.session_state.alert_features = pd.DataFrame()
-    st.session_state.all_scanned = pd.DataFrame(columns=COLUMNS)
-    st.session_state.incident_reports = {}
-    st.session_state.feedback_records = {}
-    st.session_state.copilot_messages = []
-    st.session_state.last_inspected_alert = None
-    log_audit_event("SESSION_CLEARED", "Cleared scanned telemetry, alerts, and reports.")
+if st.sidebar.button("🗑️ Clear Live Telemetry", width="stretch"):
+    reset_live_telemetry()
+    log_audit_event("SESSION_CLEARED", "Cleared live scanned telemetry, alerts, and reports.")
     st.rerun()
 
 st.sidebar.divider()
@@ -501,17 +668,31 @@ with tab_alerts:
 # ======================== TAB 3: ANALYST, HITL, WHAT-IF & COPILOT ========================
 with tab_analyst:
     if total_threats > 0:
-        max_idx = min(len(alerts), 50)
-        options = [
-            f"{alerts.loc[i, 'Alert ID']}  |  {alerts.loc[i, 'Prediction']} ({alerts.loc[i, 'Confidence']}%)  |  {alerts.loc[i, 'Severity']}  |  {alerts.loc[i, 'MITRE Technique']}  |  [{alerts.loc[i, 'Analyst Verdict']}]"
-            for i in range(max_idx)
-        ]
-        selected_label = st.selectbox("Select a flagged alert to investigate:", options)
-        selected_idx = options.index(selected_label)
+        alert_ids_list = alerts["Alert ID"].head(50).tolist()
 
+        if (
+            "selected_alert_id" not in st.session_state
+            or st.session_state.selected_alert_id not in alert_ids_list
+        ):
+            st.session_state.selected_alert_id = alert_ids_list[0]
+
+        def format_alert_option(aid: str) -> str:
+            row = alerts.loc[alerts["Alert ID"] == aid].iloc[0]
+            return (
+                f"{aid}  |  {row['Prediction']} ({row['Confidence']}%)  |  "
+                f"{row['Severity']}  |  {row['MITRE Technique']}  |  [{row['Analyst Verdict']}]"
+            )
+
+        alert_id = st.selectbox(
+            "Select a flagged alert to investigate:",
+            options=alert_ids_list,
+            format_func=format_alert_option,
+            key="selected_alert_id",
+        )
+
+        selected_idx = int(alerts.index[alerts["Alert ID"] == alert_id][0])
         flow_row = st.session_state.alert_features.iloc[[selected_idx]]
         alert_row = alerts.loc[selected_idx]
-        alert_id = alert_row["Alert ID"]
 
         if st.session_state.last_inspected_alert != alert_id:
             st.session_state.last_inspected_alert = alert_id
@@ -529,36 +710,24 @@ with tab_analyst:
         st.markdown("### 1. Human-in-the-Loop Analyst Verdict")
         fb_col1, fb_col2, fb_col3 = st.columns([1.2, 1.2, 2.6])
         with fb_col1:
-            if st.button("✅ Confirm Threat", width="stretch", key=f"confirm_{alert_id}"):
-                st.session_state.alert_history.loc[selected_idx, "Analyst Verdict"] = "Confirmed Threat"
-                row_dict = flow_row.iloc[0].to_dict()
-                row_dict["Alert ID"] = alert_id
-                row_dict["Original Prediction"] = alert_row["Prediction"]
-                row_dict["Corrected Label"] = alert_row["Prediction"]
-                row_dict["Analyst Verdict"] = "Confirmed Threat"
-                st.session_state.feedback_records[alert_id] = row_dict
-                log_audit_event(
-                    "FEEDBACK_LOGGED",
-                    f"{alert_id} marked as Confirmed Threat ({alert_row['Prediction']}).",
-                )
-                st.rerun()
+            st.button(
+                "✅ Confirm Threat",
+                width="stretch",
+                key=f"confirm_{alert_id}",
+                on_click=set_alert_verdict,
+                args=(alert_id, "Confirmed Threat"),
+            )
         with fb_col2:
-            if st.button("❌ Mark False Positive", width="stretch", key=f"fp_{alert_id}"):
-                st.session_state.alert_history.loc[selected_idx, "Analyst Verdict"] = "False Positive"
-                row_dict = flow_row.iloc[0].to_dict()
-                row_dict["Alert ID"] = alert_id
-                row_dict["Original Prediction"] = alert_row["Prediction"]
-                row_dict["Corrected Label"] = "BENIGN"
-                row_dict["Analyst Verdict"] = "False Positive"
-                st.session_state.feedback_records[alert_id] = row_dict
-                log_audit_event(
-                    "FEEDBACK_LOGGED",
-                    f"{alert_id} overridden as False Positive (Corrected Label: BENIGN).",
-                )
-                st.rerun()
+            st.button(
+                "❌ Mark False Positive",
+                width="stretch",
+                key=f"fp_{alert_id}",
+                on_click=set_alert_verdict,
+                args=(alert_id, "False Positive"),
+            )
         with fb_col3:
             st.caption(
-                f"Current Status: **{alert_row['Analyst Verdict']}** — Logged overrides export with all 69 features in the Alerts tab."
+                f"Current Status for **{alert_id}**: **{alert_row['Analyst Verdict']}** — Logged overrides export with all 69 features in the Alerts tab."
             )
 
         st.divider()
@@ -717,7 +886,7 @@ with tab_analyst:
 
 # ======================== TAB 4: AUDIT LOG & COMPLIANCE ========================
 with tab_audit:
-    st.subheader("📋 Session Audit Trail & Compliance Export")
+    st.subheader("📋 Persistent Analyst Audit Trail & Compliance Export")
     if st.session_state.audit_log:
         audit_df = pd.DataFrame(st.session_state.audit_log)
 
@@ -749,4 +918,4 @@ with tab_audit:
         filtered_audit = audit_df[audit_df["Action"].isin(selected_actions)]
         st.dataframe(filtered_audit, width="stretch", hide_index=True)
     else:
-        st.info("No actions recorded yet. Scan a traffic batch to start the compliance audit trail.")
+        st.info("No actions recorded yet. Scan a traffic batch to start your persistent audit trail.")
