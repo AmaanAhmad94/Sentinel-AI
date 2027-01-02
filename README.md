@@ -1,7 +1,5 @@
 # SentinelAI - AI-Based Cyber Threat Detection Framework
 
-> **Prototype Disclaimer:** SentinelAI is an educational and demonstration prototype trained on a lab-captured CICIDS2017 DDoS sample. High benchmark accuracy on lab datasets does not guarantee real-world intrusion detection performance.
-
 SentinelAI is an end-to-end Machine Learning, Explainable AI (SHAP), Generative AI (Gemini Flash), and Cloud/DevOps prototype for analyzing network flow traffic, flagging DDoS threats, explaining model decisions, and generating structured SOC incident reports.
 
 ## Architecture
@@ -26,29 +24,4 @@ Evaluated on an unseen **10,000-row stratified test split** (40,000 train / 10,0
 * **Confusion Matrix:** 4,262 true benign (0 false positives), 5,732 true DDoS (6 false negatives).
 * **Leakage Check:** No single feature dominates (`Avg Fwd Segment Size` at 10.4%, `Destination Port` at 4.4%).
 
-## Quickstart
 
-### Run Locally / Codespaces
-```bash
-pip install -r requirements.txt
-echo 'GEMINI_API_KEY="your_api_key_here"' > .env
-streamlit run app.py
-```
-
-### Run Unit Tests
-```bash
-pytest -v
-```
-
-### Run with Docker
-```bash
-docker build -t sentinel-ai .
-docker run -p 8080:8080 -e GEMINI_API_KEY="your_api_key_here" sentinel-ai
-```
-
-### Deploy to Google Cloud Run (Terraform)
-```bash
-cd terraform
-terraform init
-terraform apply -var="project_id=YOUR_GCP_PROJECT" -var="image_url=YOUR_ARTIFACT_REGISTRY_IMAGE"
-```
